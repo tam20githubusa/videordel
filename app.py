@@ -1,70 +1,129 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import subprocess
 import tempfile
 import os
 
-st.set_page_config(page_title="视频在线静音工具", page_icon="🎬", layout="centered")
+st.set_page_config(page_title="实时视频录制消音器", page_icon="📹", layout="centered")
 
-st.title("🎬 在线视频一键去除声音")
-st.write("上传视频，瞬间导出无声版本（采用 FFmpeg 极速封装，无需重新编码）。")
+st.title("📹 实时录像与自动消音工具")
+st.write("直接在下方相机预览窗口录制动态视频，录制结束后自动导出无声版本。")
 
-# 文件上传组件
-uploaded_file = st.file_uploader("选择视频文件", type=["mp4", "mov", "avi", "mkv", "webm"])
+# 自定义前端录像组件 (HTML5 MediaRecorder API)
+recorder_html = """
+<div style="text-align: center; font-family: sans-serif;">
+    <video id="preview" autoplay muted playsinline style="width: 100%; max-width: 500px; border-radius: 8px; background: #000; display: block; margin: 0 auto;"></video>
+    <div style="margin-top: 15px;">
+        <button id="startBtn" style="background: #ff4b4b; color: white; border: none; padding: 10px 20px; border-radius: 6px; font-size: 16px; cursor: pointer; margin-right: 10px;">🔴 开始录制</button>
+        <button id="stopBtn" disabled style="background: #555; color: white; border: none; padding: 10px 20px; border-radius: 6px; font-size: 16px; cursor: pointer;">⏹️ 停止录制</button>
+    </div>
+    <p id="status" style="margin-top: 10px; color: #888; font-size: 14px;">准备就绪，请允许摄像头和麦克风权限</p>
+</div>
 
-if uploaded_file is not None:
-    # 1. 展示原视频 preview
-    st.subheader("📹 原视频预览")
-    st.video(uploaded_file)
+<script>
+let mediaRecorder;
+let recordedChunks = [];
 
-    # 2. 处理按钮
-    if st.button("✂️ 开始去除声音", type="primary"):
-        with st.spinner("正在处理中，请稍候..."):
-            # 创建临时文件保存输入和输出
-            with tempfile.NamedTemporaryFile(delete=False, suffix='.mp4') as tmp_in:
-                tmp_in.write(uploaded_file.read())
-                input_path = tmp_in.name
+const preview = document.getElementById('preview');
+const startBtn = document.getElementById('startBtn');
+const stopBtn = document.getElementById('stopBtn');
+const status = document.getElementById('status');
 
-            output_path = tempfile.mktemp(suffix='.mp4')
+// 初始化摄像头画面
+navigator.mediaDevices.getUserMedia({ video: true, audio: true })
+    .then(stream => {
+        preview.srcObject = stream;
+        
+        startBtn.onclick = () => {
+            recordedChunks = [];
+            mediaRecorder = new MediaRecorder(stream, { mimeType: 'video/webm' });
+            
+            mediaRecorder.ondataavailable = event => {
+                if (event.data.size > 0) recordedChunks.push(event.data);
+            };
+            
+            mediaRecorder.onstop = () => {
+                const blob = new Blob(recordedChunks, { type: 'video/webm' });
+                const reader = new FileReader();
+                reader.readAsDataURL(blob);
+                reader.onloadend = () => {
+                    const base64data = reader.result;
+                    // 通过 Streamlit 的自定义事件传回 base64 视频数据
+                    window.parent.postMessage({
+                        type: "streamlit:setComponentValue",
+                        value: base64data
+                    }, "*");
+                };
+                status.innerText = "录制完成！正在传送数据...";
+            };
 
-            try:
-                # 执行 FFmpeg 命令：-c:v copy (复制视频流，不重编码，极速) -an (去除音频)
-                cmd = [
-                    "ffmpeg", "-y",
-                    "-i", input_path,
-                    "-c:v", "copy",
-                    "-an",
-                    output_path
-                ]
+            mediaRecorder.start();
+            startBtn.disabled = true;
+            stopBtn.disabled = false;
+            stopBtn.style.background = "#0070f3";
+            status.innerText = "🔴 正在录制中...";
+        };
 
-                # 运行子进程
-                result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        stopBtn.onclick = () => {
+            mediaRecorder.stop();
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+            stopBtn.style.background = "#555";
+        };
+    })
+    .catch(err => {
+        status.innerText = "❌ 摄像头获取失败：" + err.message;
+    });
+</script>
+"""
 
-                if result.returncode == 0 and os.path.exists(output_path):
-                    st.success("🎉 去除声音成功！")
-                    
-                    # 读取处理好的视频并提供下载
-                    with open(output_path, "rb") as file:
-                        video_bytes = file.read()
+# 在 Streamlit 中渲染录像组件
+video_data = components.html(recorder_html, height=400)
 
-                    st.subheader("🎉 处理结果预览")
-                    st.video(video_bytes)
+# 当用户停止录像并传送回 Base64 数据后，后端触发 FFmpeg 自动消音
+if video_data is not None:
+    st.divider()
+    st.subheader("⚙️ 正在自动处理视频...")
+    
+    import base64
+    # 解码前端发过来的 base64 视频流
+    header, encoded = video_data.split(",", 1)
+    raw_bytes = base64.b64decode(encoded)
 
-                    st.download_button(
-                        label="⬇️ 下载无声视频",
-                        data=video_bytes,
-                        file_name=f"muted_{uploaded_file.name}",
-                        mime="video/mp4"
-                    )
-                else:
-                    st.error("❌ 处理失败，请检查系统是否安装了 FFmpeg。")
-                    st.code(result.stderr)
+    with tempfile.NamedTemporaryFile(delete=False, suffix='.webm') as tmp_in:
+        tmp_in.write(raw_bytes)
+        input_path = tmp_in.name
 
-            except Exception as e:
-                st.error(f"运行出错: {str(e)}")
+    output_path = tempfile.mktemp(suffix='.mp4')
 
-            finally:
-                # 3. 清理临时文件，防止占满磁盘
-                if os.path.exists(input_path):
-                    os.remove(input_path)
-                if os.path.exists(output_path):
-                    os.remove(output_path)
+    try:
+        with st.spinner("正在剥离声音 track..."):
+            # FFmpeg 移除音频 track (-an) 并封装成 mp4
+            cmd = [
+                "ffmpeg", "-y",
+                "-i", input_path,
+                "-c:v", "copy",
+                "-an",
+                output_path
+            ]
+            
+            subprocess.run(cmd, check=True)
+
+            with open(output_path, "rb") as f:
+                silent_bytes = f.read()
+
+            st.success("🎉 静音视频处理完成！")
+            st.video(silent_bytes)
+
+            st.download_button(
+                label="⬇️ 下载无声视频 (MP4)",
+                data=silent_bytes,
+                file_name="silent_recording.mp4",
+                mime="video/mp4"
+            )
+
+    except Exception as e:
+        st.error(f"消音失败: {e}")
+    finally:
+        if os.path.exists(input_path): os.remove(input_path)
+        if os.path.exists(output_path): os.remove(output_path)
